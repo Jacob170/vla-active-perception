@@ -44,6 +44,9 @@ Env vars:
     SE_N           plans per reading (default 10)
     SE_HORIZONS    comma list of H (default "10,50")
     SE_EPS         clustering radius (default 0.02)
+    SE_EPS_BY_H    per-horizon radius, e.g. "10:0.01,50:0.03". Horizons not listed use SE_EPS. Unset = stock.
+    INIT_STATE_OFFSET  first init state used by every task (default 0). Episode k uses init state
+                   OFFSET + k. Use with a different --seed to add episodes that do not repeat earlier ones.
     SE_SEED        seed of the private SE generator (default 1234)
     SE_VIDEO       1 = save one mp4 per episode, videos/task{T}_ep{E}_{OK|FAIL}.mp4: agentview and
                    wrist side by side (upright, as the model sees them), with step and SE written on
@@ -80,6 +83,12 @@ except (ImportError, AttributeError):
 N_SAMPLES = int(os.environ.get("SE_N", "10"))
 HORIZONS = tuple(int(h) for h in os.environ.get("SE_HORIZONS", "10,50").split(","))
 EPS = float(os.environ.get("SE_EPS", "0.02"))
+EPS_BY_H = {H: EPS for H in HORIZONS}
+for _kv in filter(None, os.environ.get("SE_EPS_BY_H", "").split(",")):
+    _h, _e = _kv.split(":")
+    assert int(_h) in EPS_BY_H, f"SE_EPS_BY_H names horizon {_h} not in SE_HORIZONS"
+    EPS_BY_H[int(_h)] = float(_e)
+INIT_STATE_OFFSET = int(os.environ.get("INIT_STATE_OFFSET", "0"))
 SE_SEED = int(os.environ.get("SE_SEED", "1234"))
 SE_VIDEO = os.environ.get("SE_VIDEO", "0") == "1"
 VIDEO_FPS = 20  # LIBERO control frequency
@@ -119,14 +128,15 @@ def pose_distance(A, B):
     return np.linalg.norm(pa - pb) + LAMBDA_R * np.arccos(cos) + LAMBDA_G * abs(ga - gb)
 
 
-def semantic_entropy(poses):
+def semantic_entropy(poses, eps=None):
     """Greedy eps-clustering, then SE = -sum p ln p + (C - 1) / (2N) (Miller-Madow)."""
+    eps = EPS if eps is None else eps
     n = len(poses)
     order = np.random.default_rng(CLUSTER_SHUFFLE_SEED).permutation(n)
     reps, labels = [], np.full(n, -1)
     for i in order:
         for c, r in enumerate(reps):
-            if pose_distance(poses[i], poses[r]) <= EPS:
+            if pose_distance(poses[i], poses[r]) <= eps:
                 labels[i] = c
                 break
         else:
@@ -285,7 +295,7 @@ def _select_action(self, batch):
            "eef_pos": R.eef_pos.copy(), "eef_mat": R.eef_mat.copy()}
     for H in HORIZONS:
         poses = [integrate_chunk(c, R.eef_pos, R.eef_mat, H) for c in plans]
-        row[f"se_h{H}"], row[f"ncl_h{H}"] = semantic_entropy(poses)
+        row[f"se_h{H}"], row[f"ncl_h{H}"] = semantic_entropy(poses, EPS_BY_H[H])
     R.steps.append(row)
     if SE_VIDEO:
         t = len(R.steps) - 1
@@ -300,6 +310,12 @@ _orig_run_one = ev.run_one
 
 def _run_one(task_group, task_id, env, **kwargs):
     R.task_id, R.episode_in_task = task_id, 0
+    if INIT_STATE_OFFSET:
+        sub = env.envs[0]
+        while not hasattr(sub, "init_state_id") and hasattr(sub, "env"):
+            sub = sub.env
+        sub.init_state_id = INIT_STATE_OFFSET
+        print(f"[a13b] task {task_id}: init_state_id starts at {sub.init_state_id}", flush=True)
     return _orig_run_one(task_group, task_id, env, **kwargs)
 
 
@@ -350,6 +366,7 @@ def _save_episode(success, wall_s):
         "actions": np.stack([s["action"] for s in steps]),        # (T, 7) executed, env units
         "infer_s": np.array([s["infer_s"] for s in steps]),
         "pos_scale": np.array(POS_SCALE), "rot_scale": np.array(ROT_SCALE), "eps": np.array(EPS),
+        "init_state_offset": np.array(INIT_STATE_OFFSET),
     }
     row = {"task_id": R.task_id, "episode_in_task": R.episode_in_task, "success": success,
            "steps": len(steps), "wall_s": round(wall_s, 1),
@@ -358,6 +375,8 @@ def _save_episode(success, wall_s):
         se = np.array([s[f"se_h{H}"] for s in steps])
         ncl = np.array([s[f"ncl_h{H}"] for s in steps])
         arrays[f"se_h{H}"], arrays[f"ncl_h{H}"] = se, ncl
+        if os.environ.get("SE_EPS_BY_H"):
+            arrays[f"eps_h{H}"] = np.array(EPS_BY_H[H])
         row[f"se_h{H}"] = {"mean": round(float(se.mean()), 4), "max": round(float(se.max()), 4),
                            "frac_zero": round(float((se == 0).mean()), 3),
                            "clusters_max": int(ncl.max())}
@@ -392,7 +411,7 @@ def _write_summary():
                   "at refill steps plan 0 of the SE set is the executed plan",
         "rng_restores": R.rng_restores,
         "libero_source": R.libero_source,
-        "settings": {"video": SE_VIDEO, "N": N_SAMPLES, "horizons": HORIZONS, "eps": EPS, "se_seed": SE_SEED, "lambda_r": LAMBDA_R,
+        "settings": {"video": SE_VIDEO, "N": N_SAMPLES, "horizons": HORIZONS, "eps": EPS, "eps_by_h": EPS_BY_H, "init_state_offset": INIT_STATE_OFFSET, "se_seed": SE_SEED, "lambda_r": LAMBDA_R,
                      "lambda_g": LAMBDA_G, "pos_scale": POS_SCALE, "rot_scale": ROT_SCALE,
                      "scale_source": R.scale_source},
         "se_upper_bound": round(bound, 4),
@@ -408,8 +427,9 @@ def _check_libero_source():
     from libero.libero import get_libero_path
     assert "site-packages" in libero.__file__, f"libero is not hf-libero: {libero.__file__} (run under env -u PYTHONPATH)"
     variant = os.environ.get("LIBERO_VARIANT", "classic")
-    bddl = os.path.realpath(os.path.join(get_libero_path("bddl_files"), "libero_spatial"))
-    init = os.path.realpath(os.path.join(get_libero_path("init_states"), "libero_spatial"))
+    suite = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--env.task=")), "libero_spatial")
+    bddl = os.path.realpath(os.path.join(get_libero_path("bddl_files"), suite))
+    init = os.path.realpath(os.path.join(get_libero_path("init_states"), suite))
     hf_root = os.path.realpath(os.path.dirname(libero.__file__))
     if variant == "classic":
         ok = bddl.startswith(hf_root) and init.startswith(hf_root)
