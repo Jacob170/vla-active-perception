@@ -15,7 +15,8 @@ were marked (Jacob proposed band / 3-in-a-row / leave-one-out in the thread; Cla
   * Alarm: the first step t at which SE > band at t-2, t-1 and t (three consecutive readings, band defined at all
     three). alarm_step = t (the third reading).
   * Failure onset: marked by Jacob from the video BEFORE seeing any SE curve, as the frame step where things start to
-    go wrong (missed grasp, dropped object, arm starts repeating). File onsets.csv: episode,onset_step,note.
+    go wrong (missed grasp, dropped object, arm starts repeating). File onsets.csv: episode,onset_step,onset_sec,note
+    (give onset_step, or onset_sec = seconds into the video; step = round(sec * 20), one frame per env step).
   * Failure outcomes: EARLY if alarm_step <= onset_step (lead = onset_step - alarm_step); LATE if the alarm comes
     after onset; NONE if no alarm. NO_COVERAGE if onset_step is past the last step where the band is defined and no
     alarm came before it (cannot be judged).
@@ -35,6 +36,7 @@ K_SD = 2.0
 RUNLEN = 3
 HS = (10, 50)
 BAND_H = 28        # height of the black text band written by a13b_own_loop._video_frame
+VIDEO_FPS = 20     # a13b_own_loop.VIDEO_FPS
 KEEP_X = 235       # "task08 ep00 step 123" ends before this x at font 0.55; SE text comes after
 
 
@@ -117,13 +119,53 @@ def analyze(E, onsets):
     return out
 
 
+def plot(E, onsets, run):
+    """Descriptive figure, made only after the rule ran: SE per step of each failure with the band (all 14
+    successes), the onset and the alarm. Not part of the decision."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception as ex:
+        print(f"[plot] skipped: {ex}")
+        return
+    succ = [e for e in E if e["success"]]
+    fail = sorted([e for e in E if not e["success"]], key=lambda e: e["ep"])
+    for H in HS:
+        fig, axs = plt.subplots(len(fail), 1, figsize=(10, 2.2 * len(fail)), sharex=True, squeeze=False)
+        for ax, e in zip(axs[:, 0], fail):
+            T = len(e["se"][H])
+            b = band(succ, H, T)
+            a = first_alarm(e["se"][H], b)
+            ax.plot(e["se"][H], lw=0.8, color="tab:red", label="SE (failure)")
+            ax.plot(b, lw=1.2, color="tab:gray", label="band: success mean + 2 SD")
+            on = onsets[e["ep"]]["onset_step"]
+            ax.axvline(on, color="k", ls="--", lw=1, label="onset (video)")
+            if a is not None:
+                ax.axvline(a, color="tab:orange", lw=1.5, label="alarm")
+            ax.set_ylabel(f"ep {e['ep']}")
+        axs[0, 0].legend(loc="upper left", fontsize=7, ncol=4)
+        axs[-1, 0].set_xlabel("step")
+        fig.suptitle(f"LIBERO-10 task 8 failures, SE H{H}")
+        fig.tight_layout()
+        out = os.path.join(run, f"early_warning_t8_H{H}.png")
+        fig.savefig(out, dpi=110)
+        plt.close(fig)
+        print(f"[plot] {out}")
+
+
 def read_onsets(path):
     o = {}
     with open(path, newline="") as fh:
         for row in csv.DictReader(fh):
             if not row.get("episode", "").strip():
                 continue
-            o[int(row["episode"])] = {"onset_step": int(row["onset_step"]), "note": row.get("note", "")}
+            if (row.get("onset_step") or "").strip():
+                step = int(row["onset_step"])
+            else:  # seconds into the video: one frame per env step at VIDEO_FPS, frame k = step k
+                step = int(round(float(row["onset_sec"]) * VIDEO_FPS))
+            o[int(row["episode"])] = {"onset_step": step, "note": row.get("note", ""),
+                                      "onset_sec": (row.get("onset_sec") or "").strip()}
     return o
 
 
@@ -156,7 +198,8 @@ def main():
         return blind(a.run)
     if not a.onsets:
         sys.exit("analyze needs --onsets (marked from the videos first)")
-    res = {"rule": __doc__, "result": analyze(load(a.run), read_onsets(a.onsets))}
+    E, onsets = load(a.run), read_onsets(a.onsets)
+    res = {"rule": __doc__, "onsets": {str(k): v for k, v in sorted(onsets.items())}, "result": analyze(E, onsets)}
     out = os.path.join(a.run, "early_warning_t8.json")
     with open(out, "w") as fh:
         json.dump(res, fh, indent=1)
@@ -165,6 +208,7 @@ def main():
               f"median lead {v['lead_steps']['median']}, counts {v['counts']}, "
               f"successes with false alarm {v['successes_false_alarm']}")
     print(f"written {out}")
+    plot(E, onsets, a.run)
 
 
 if __name__ == "__main__":
